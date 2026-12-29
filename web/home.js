@@ -78,7 +78,7 @@ function songRow(song, { note = '', extra = [] } = {}) {
   if (!song.ready) {
     // Resting on a song is a strong hint: start its slow YouTube step before the click.
     let timer;
-    li.addEventListener('pointerenter', () => { timer = setTimeout(prefetch, 300, song); });
+    li.addEventListener('pointerenter', () => { timer = setTimeout(prefetch, 800, song); });
     li.addEventListener('pointerleave', () => clearTimeout(timer));
   }
   return li;

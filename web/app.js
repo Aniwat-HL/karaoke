@@ -406,7 +406,7 @@ async function followAi(id, token) {
         if (tap) return;
         song = job.song;
         showLyrics();
-        return say(job.ai ? 'ใส่เนื้อร้องตามจังหวะแล้ว' : '', 3000);
+        return say(!job.ai ? '' : job.song.retryWords ? 'YouTube ไม่ให้ค้นชั่วคราว ใช้เนื้อที่ AI ฟังได้ไปก่อน จะค้นใหม่ให้เอง' : 'ใส่เนื้อร้องตามจังหวะแล้ว', 5000);
       }
       if (over && (job.ai || job.song.aiTried)) return say('หาเนื้อร้องไม่พบ กด “เนื้อเพลง” เพื่อวางเนื้อเอง', 8000);
       if (!job.ai) await api(`/api/songs/${id}/ai-lyrics`, { method: 'POST' });
