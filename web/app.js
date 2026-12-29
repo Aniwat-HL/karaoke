@@ -14,87 +14,10 @@ async function api(path, options = {}) {
   if (options.body) options = { ...options, body: JSON.stringify(options.body), headers: { 'Content-Type': 'application/json' } };
   let res;
   try { res = await fetch(path, options); }
-  catch { throw new Error('ติดต่อโปรแกรมไม่ได้ เปิด start.bat อยู่หรือไม่'); }
+  catch { throw new Error('ติดต่อโปรแกรมไม่ได้ ลองปิดแล้วเปิดโปรแกรมใหม่'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `ผิดพลาด (${res.status})`);
   return data;
-}
-
-/* ---------- home: search and library ---------- */
-
-function songButton(song, note) {
-  const button = el('button', 'song');
-  const img = el('img');
-  img.src = `https://i.ytimg.com/vi/${song.id}/mqdefault.jpg`;
-  img.alt = '';
-  img.loading = 'lazy';
-  const info = el('span', 'info');
-  const sub = el('span', 'sub', [song.channel, clock(song.duration), note].filter(Boolean).join(' · '));
-  info.append(el('span', 'name', song.title), sub);
-  button.append(img, info);
-  button.addEventListener('click', () => openSong(song));
-  return button;
-}
-
-function queueButton(song) {
-  const button = el('button', '', '+ คิว');
-  button.setAttribute('aria-label', 'เก็บเข้าคิว ' + song.title);
-  button.addEventListener('click', () => addToQueue(song));
-  return button;
-}
-
-const prefetch = song => { fetch(`/api/songs/${song.id}/prefetch`, { method: 'POST' }).catch(() => {}); };
-
-$('searchForm').addEventListener('submit', async e => {
-  e.preventDefault();
-  const q = $('query').value.trim();
-  if (!q) return;
-  const submit = $('searchForm').querySelector('button');
-  submit.disabled = true;
-  $('homeMessage').textContent = 'กำลังค้นหา…';
-  try {
-    const rows = await api('/api/search?q=' + encodeURIComponent(q));
-    $('results').replaceChildren(...rows.map(resultRow));
-    $('resultsSection').hidden = false;
-    $('homeMessage').textContent = rows.length ? '' : 'ไม่พบเพลง ลองใช้คำอื่น';
-    if (rows.length && !rows[0].ready) prefetch(rows[0]);
-  } catch (err) { $('homeMessage').textContent = err.message; }
-  submit.disabled = false;
-});
-
-function resultRow(song) {
-  const li = el('li');
-  const button = songButton(song, song.ready ? 'พร้อมร้อง' : '');
-  if (!song.ready) {
-    // Resting on a song is a strong hint: start its slow YouTube step before the click.
-    let timer;
-    button.addEventListener('pointerenter', () => { timer = setTimeout(prefetch, 300, song); });
-    button.addEventListener('pointerleave', () => clearTimeout(timer));
-  }
-  li.append(button, queueButton(song));
-  return li;
-}
-
-async function loadLibrary() {
-  try {
-    const songs = await api('/api/songs');
-    $('libraryEmpty').hidden = songs.length > 0;
-    $('library').replaceChildren(...songs.map(song => {
-      const li = el('li');
-      const del = el('button', '', 'ลบ');
-      del.setAttribute('aria-label', 'ลบ ' + song.title);
-      del.addEventListener('click', async () => {
-        if (!confirm(`ลบ "${song.title}" ออกจากเครื่อง?`)) return;
-        try {
-          if (queue.some(s => s.id === song.id)) await saveQueue(queue.filter(s => s.id !== song.id));
-          await api('/api/songs/' + song.id, { method: 'DELETE' });
-        } catch (err) { $('homeMessage').textContent = err.message; }
-        loadLibrary();
-      });
-      li.append(songButton(song, song.hasLyrics ? '' : 'ยังไม่มีเนื้อเพลง'), queueButton(song), del);
-      return li;
-    }));
-  } catch (err) { $('homeMessage').textContent = err.message; }
 }
 
 /* ---------- queue: prepared in the background, in this order ---------- */
@@ -118,8 +41,8 @@ async function saveQueue(items) {
 }
 
 function addToQueue(song) {
-  if (queue.some(s => s.id === song.id)) { $('homeMessage').textContent = 'เพลงนี้อยู่ในคิวแล้ว'; return; }
-  $('homeMessage').textContent = '';
+  if (queue.some(s => s.id === song.id)) { tell('เพลงนี้อยู่ในรายการร้องแล้ว'); return; }
+  tell('เก็บเข้ารายการร้องแล้ว โปรแกรมกำลังเตรียมให้');
   saveQueue([...queue, { ...song, state: 'queued', progress: 0 }]);
 }
 
@@ -138,6 +61,7 @@ function queueStatus(song) {
 }
 
 function drawQueue() {
+  drawStatus();
   $('next').hidden = !queue.length;
   $('next').textContent = 'ถัดไป: ' + (queue[0]?.title ?? '');
   $('queueEmpty').hidden = queue.length > 0;
@@ -186,7 +110,7 @@ function queueRow(song, index) {
     el('span', 'grip', '⠿'), sing,
     act('up', '↑', 'เลื่อนขึ้น', () => moveInQueue(song.id, at() - 1), index === 0),
     act('down', '↓', 'เลื่อนลง', () => moveInQueue(song.id, at() + 1), index === queue.length - 1),
-    act('drop', '✕', 'เอาออกจากคิว', () => saveQueue(queue.filter(s => s.id !== song.id))),
+    act('drop', '✕', 'เอาออกจากรายการร้อง', () => saveQueue(queue.filter(s => s.id !== song.id))),
   );
   paintStatus(li, song);
   li.addEventListener('dragstart', e => {
@@ -467,7 +391,30 @@ function showLyrics() {
   $('plain').textContent = untimed ? song.lyrics : '';
   $('lines').hidden = !lines.length;
   $('offset').textContent = `${song.offset > 0 ? '+' : ''}${song.offset.toFixed(1)} วิ`;
-  say(song.lyrics.trim() ? '' : 'ยังไม่มีเนื้อเพลง กด “เนื้อเพลง” ด้านบนเพื่อค้นหาหรือวางเอง');
+  say('');
+}
+
+// Songs without lyrics are given to the AI on the server; show how far it is, then its result.
+async function followAi(id, token) {
+  for (;;) {
+    const job = await api('/api/songs/' + id);
+    if (token !== openToken) return;
+    if (job.state === 'done') {
+      if (job.ai?.state === 'error') return say('AI หาเนื้อร้องไม่สำเร็จ: ' + job.ai.error, 8000);
+      const over = !job.ai || ['done', 'none'].includes(job.ai.state);
+      if (over && job.song.lyrics.trim()) {
+        if (tap) return;
+        song = job.song;
+        showLyrics();
+        return say(job.ai ? 'ใส่เนื้อร้องตามจังหวะแล้ว' : '', 3000);
+      }
+      if (over && (job.ai || job.song.aiTried)) return say('หาเนื้อร้องไม่พบ กด “เนื้อเพลง” เพื่อวางเนื้อเอง', 8000);
+      if (!job.ai) await api(`/api/songs/${id}/ai-lyrics`, { method: 'POST' });
+      else if (!waiting && !tap) say(aiText(job.ai));
+    }
+    await sleep(700);
+    if (token !== openToken) return;
+  }
 }
 
 function setSlot(slot, line) {
@@ -617,6 +564,16 @@ $('lyricsSave').addEventListener('click', async () => {
   catch (err) { $('lyricsMessage').textContent = err.message; }
 });
 
+$('lyricsAi').addEventListener('click', async () => {
+  const id = song.id, token = openToken;
+  try {
+    if ($('lyricsText').value !== song.lyrics) await saveLyrics({ lyrics: $('lyricsText').value, offset: 0 });
+    await api(`/api/songs/${id}/ai-lyrics`, { method: 'POST' });
+    $('lyricsDialog').close();
+    await followAi(id, token);
+  } catch (err) { $('lyricsMessage').textContent = err.message; if (token === openToken) say(err.message, 6000); }
+});
+
 $('lyricsTap').addEventListener('click', () => {
   const words = stripStamps($('lyricsText').value);
   if (!words.length) { $('lyricsMessage').textContent = 'วางเนื้อเพลงก่อน แล้วค่อยจับจังหวะ'; return; }
@@ -642,6 +599,7 @@ async function openSong(info) {
   if (tap) endTap();
   pause();
   song = { lyrics: '', offset: 0, ...info };
+  remember(info);
   position = songLength = 0;
   chunks = [];
   $('home').hidden = true;
@@ -661,6 +619,7 @@ async function openSong(info) {
     loadVideo(song.id, token);
     if (job.state === 'done') await openFinished(job.song, token);
     else await openLive(info.id, token);
+    if (token === openToken && !song.lyrics.trim()) await followAi(info.id, token);
   } catch (err) {
     if (token === openToken) { waiting = false; setPlayLabel(); say(err.message); }
   }
@@ -758,7 +717,7 @@ function closeSong() {
   lines = [];
   $('player').hidden = true;
   $('home').hidden = false;
-  loadLibrary();
+  show(view.name, view.arg);
 }
 
 const togglePlay = () => {
@@ -900,6 +859,3 @@ $('updateNow').addEventListener('click', async () => {
   }
 })();
 
-loadLibrary();
-api('/api/queue').then(items => { queue = items; drawQueue(); }).catch(() => {}).finally(pollQueue);
-requestAnimationFrame(frame);
