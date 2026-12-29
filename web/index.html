@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>คาราโอเกะ</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎤</text></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<main id="home">
+  <div class="row top"><h1>คาราโอเกะ</h1><button id="openSettings">ตั้งค่า</button></div>
+  <div id="updateBar" class="row" hidden><span id="updateText" role="status"></span><button id="updateNow" class="primary">อัปเดตเลย</button></div>
+  <form id="searchForm">
+    <input id="query" type="search" aria-label="ค้นหาเพลง" placeholder="ชื่อเพลง ศิลปิน หรือวางลิงก์ YouTube" autocomplete="off" autofocus>
+    <button class="primary">ค้นหา</button>
+  </form>
+  <p id="homeMessage" role="status"></p>
+  <div id="columns">
+  <div>
+  <section id="resultsSection" hidden>
+    <h2>ผลการค้นหา</h2>
+    <ul id="results" class="songs"></ul>
+  </section>
+  <section>
+    <h2>เพลงพร้อมร้อง</h2>
+    <ul id="library" class="songs"></ul>
+    <p id="libraryEmpty" class="muted" hidden>ยังไม่มีเพลง ค้นหาแล้วกดที่เพลงเพื่อร้องได้เลย</p>
+  </section>
+  </div>
+  <section id="queueSection">
+    <div class="row"><h2>คิวเพลง</h2><button id="queueStart" class="primary" hidden>ร้องตามคิว</button></div>
+    <ul id="queue"></ul>
+    <p id="queueEmpty" class="muted">กด “+ คิว” ที่เพลงไหนก็ได้ โปรแกรมจะเตรียมคาราโอเกะไว้ให้ก่อน ลากเพื่อสลับลำดับ</p>
+  </section>
+  </div>
+</main>
+
+<div id="player" hidden>
+  <div id="backdrop"></div>
+  <video id="video" muted playsinline disablepictureinpicture tabindex="-1" hidden></video>
+  <div id="videoStatus" role="status"></div>
+  <header>
+    <button id="back">← เลือกเพลง</button>
+    <div id="nowPlaying"></div>
+    <button id="next" hidden></button>
+    <button id="editLyrics">เนื้อเพลง</button>
+    <button id="fullscreen">เต็มจอ</button>
+  </header>
+
+  <div id="stage">
+    <div id="notice"></div>
+    <div id="plain" hidden></div>
+    <div id="lines">
+      <div id="countdown" aria-hidden="true"></div>
+      <div class="line"><span class="text"><span class="base"></span><span class="fill" aria-hidden="true"></span></span></div>
+      <div class="line"><span class="text"><span class="base"></span><span class="fill" aria-hidden="true"></span></span></div>
+    </div>
+    <div id="tapPanel" hidden>
+      <p class="muted">แตะปุ่ม (หรือกด Space) ตอนเริ่มร้องแต่ละบรรทัด</p>
+      <p id="tapNext"></p>
+      <p id="tapAfter" class="muted"></p>
+      <button id="tapMark" class="primary">เริ่มร้องบรรทัดนี้</button>
+      <div class="row"><button id="tapUndo">ย้อนหนึ่งบรรทัด</button><button id="tapCancel">ยกเลิก</button></div>
+    </div>
+  </div>
+
+  <footer>
+    <div class="row timeline">
+      <button id="play" class="primary">เล่น</button>
+      <span id="now">0:00</span>
+      <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="ตำแหน่งเพลง">
+      <span id="total">0:00</span>
+    </div>
+    <div class="row knobs">
+      <label>ดนตรี <input id="musicVol" type="range" min="0" max="1" step="0.01" value="0.9"></label>
+      <label>เสียงร้องนำ <input id="vocalVol" type="range" min="0" max="1" step="0.01" value="0"></label>
+      <button id="mic" aria-pressed="false">เปิดไมค์</button>
+      <label>ไมค์ <input id="micVol" type="range" min="0" max="2" step="0.01" value="1"></label>
+      <label>เอคโค่ <input id="echo" type="range" min="0" max="0.7" step="0.01" value="0.3"></label>
+      <span class="nudge">เนื้อเพลง
+        <button id="earlier" title="ให้เนื้อเพลงขึ้นเร็วขึ้น">เร็วขึ้น</button>
+        <output id="offset">0.0 วิ</output>
+        <button id="later" title="ให้เนื้อเพลงขึ้นช้าลง">ช้าลง</button>
+      </span>
+    </div>
+  </footer>
+</div>
+
+<dialog id="lyricsDialog">
+  <h2>เนื้อเพลง</h2>
+  <form id="lyricsSearch" class="row">
+    <input id="lyricsQuery" type="search" aria-label="ค้นหาเนื้อเพลง" placeholder="ชื่อเพลงและศิลปิน">
+    <button>ค้นหาเนื้อ</button>
+  </form>
+  <ul id="lyricsResults"></ul>
+  <label for="lyricsText">หรือวางเนื้อเพลงเอง บรรทัดละวรรค</label>
+  <textarea id="lyricsText" rows="10" spellcheck="false"></textarea>
+  <p id="lyricsMessage" role="status" class="muted"></p>
+  <div class="row end">
+    <button id="lyricsClose">ปิด</button>
+    <button id="lyricsTap">จับจังหวะเอง</button>
+    <button id="lyricsSave" class="primary">บันทึก</button>
+  </div>
+</dialog>
+
+<dialog id="settingsDialog">
+  <h2>ตั้งค่า</h2>
+  <label for="folderPath">โฟลเดอร์เก็บเพลง</label>
+  <div class="row">
+    <input id="folderPath" type="text" spellcheck="false">
+    <button id="folderPick" hidden>เลือก…</button>
+  </div>
+  <p class="muted">เพลงทั้งหมดจะย้ายไปที่โฟลเดอร์ใหม่ และเพลงใหม่จะเก็บที่นั่นด้วย</p>
+  <div class="row">
+    <button id="folderMove" class="primary">ย้ายเพลงไปที่นี่</button>
+    <button id="folderOpen">เปิดโฟลเดอร์ปัจจุบัน</button>
+  </div>
+  <p id="folderMessage" role="status"></p>
+  <h3>อัปเดต</h3>
+  <p id="versionText" class="muted"></p>
+  <div class="row">
+    <button id="updateCheck">ตรวจหาอัปเดต</button>
+    <button id="downloaderUpdate" title="กดเมื่อโหลดเพลงจาก YouTube ไม่ได้">อัปเดตตัวโหลด YouTube</button>
+  </div>
+  <p id="settingsMessage" role="status"></p>
+  <div class="row end"><button id="settingsClose">ปิด</button></div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
