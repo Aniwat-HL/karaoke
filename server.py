@@ -30,7 +30,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import lyrics
 import updater
-from library import HOME, FolderError, Library
+from library import HOME, FolderError, Library, read_config, write_config
 
 ROOT = Path(__file__).resolve().parent
 library_store = Library()
@@ -184,9 +184,41 @@ def ydl(**extra):
         "ffmpeg_location": FFMPEG, "js_runtimes": JS_RUNTIMES, **extra})
 
 
+class Blocked(Exception):
+    """YouTube refuses requests for now. Background work must wait, not insist."""
+
+
+# Kept in the settings, so that restarting the program does not start asking again.
+blocked = {"until": read_config().get("youtubeBlockedUntil", 0), "wait": 1800}
+
+
+def is_blocked() -> bool:
+    return time.time() < blocked["until"]
+
+
+def note_refusal(error: Exception) -> bool:
+    if "not a bot" not in str(error) and "429" not in str(error):
+        return False
+    if not is_blocked():
+        blocked["until"] = time.time() + blocked["wait"]
+        blocked["wait"] = min(blocked["wait"] * 2, 6 * 3600)
+        write_config(youtubeBlockedUntil=blocked["until"])
+    return True
+
+
 def extract(video_id: str) -> dict:
-    with ydl() as y:
-        return y.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False, process=False)
+    try:
+        with ydl() as y:
+            info = y.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False, process=False)
+    except yt_dlp.utils.DownloadError as e:
+        note_refusal(e)
+        raise
+    if blocked["until"]:  # it answers again
+        blocked.update(until=0, wait=1800)
+        write_config(youtubeBlockedUntil=0)
+        ai_wake.set()
+        queue_changed.set()
+    return info
 
 
 def request_info(video_id: str, fresh=False):
@@ -346,13 +378,14 @@ def process(video_id: str, job: dict):
         release.start()
     except Exception as e:  # shown to the user in the page
         print(f"[{video_id}] {e}", file=sys.stderr)
-        job.update(state="error", error=explain(e), pcm=None)
+        job.update(state="error", error=explain(e), pcm=None, refused=note_refusal(e))
     finally:
         urgent.discard(video_id)
 
 
 # ---------- AI lyrics: one song at a time, the last one asked for goes first ----------
 
+RETRY_EVERY = 1800  # seconds
 ai_jobs: dict = {}
 early_words: dict = {}  # searches started while the song was still downloading
 words_pool = ThreadPoolExecutor(3)
@@ -375,49 +408,73 @@ def request_ai(video_id: str, first=True) -> dict:
 
 
 def find_words(meta: dict) -> list:
-    """Every text that might be this song's words: (source, lines, is it known to be only lyrics)."""
-    found = []
-    if meta["lyrics"].strip():
+    """Texts that might be this song's words, without asking YouTube: (source, lines, only lyrics?)."""
+    if meta["lyrics"].strip() and not waiting_for_words(meta):
         return [("text", lyrics.plain_lines(meta["lyrics"]), True)]
-    seen = set()
+    found, seen = [], set()
     for row in lyrics.lrclib_rows(meta["title"], meta["channel"]):
         lines = lyrics.plain_lines(row["text"])
         key = lyrics.squash("".join(lines))[:200]
         if key and key not in seen and len(seen) < 4:
             seen.add(key)
             found.append(("lrclib", lines, True))
-    others = [r for r in videos_about(lyrics.clean_title(meta["title"])) if lyrics.is_same_song(meta["title"], r["title"])]
-    return found + described([meta["id"], *(r["id"] for r in others if r["id"] != meta["id"])][:5])
-
-
-def videos_about(query: str) -> list:
-    try:
-        with ydl(extract_flat=True, skip_download=True) as y:
-            return song_rows(y.extract_info(f"ytsearch8:{query} เนื้อเพลง", download=False)["entries"])
-    except (yt_dlp.utils.DownloadError, KeyError, TypeError) as e:
-        print(f"looking for words: {e}", file=sys.stderr)
-        return []
-
-
-def described(ids: list) -> list:
-    """Words that uploaders wrote into the description of these videos."""
-    found = []
-    for video_id in ids:
-        try:
-            lines = lyrics.description_words(request_info(video_id).result().get("description") or "")
-        except Exception:  # one unavailable video must not stop the others
-            continue
-        if lines:
-            found.append(("youtube", lines, False))
     return found
 
 
-def find_by_ear(words: list) -> list:
-    """The title led nowhere (another alphabet, say): search for a line that was heard."""
-    rows, found = videos_about(lyrics.memorable(words))[:5], []
-    for row in rows[:3]:
-        found += [("lrclib", lyrics.plain_lines(r["text"]), True) for r in lyrics.lrclib_rows(row["title"], row["channel"])[:2]]
-    return found + described([r["id"] for r in rows])
+def waiting_for_words(meta: dict) -> bool:
+    """The lyrics are only what the AI heard, because YouTube could not be searched at the time."""
+    return meta.get("lyricsSource") == "heard" and meta.get("retryWords", True)
+
+
+def videos_about(query: str) -> list:
+    if is_blocked():
+        raise Blocked
+    try:
+        with ydl(extract_flat=True, skip_download=True) as y:
+            return song_rows(y.extract_info(f"ytsearch8:{query} เนื้อเพลง", download=False)["entries"])
+    except yt_dlp.utils.DownloadError as e:  # refused, or no internet: worth another try later
+        note_refusal(e)
+        raise Blocked from e
+
+
+PAUSE = 5  # seconds between videos that are only opened to read their description
+
+
+def youtube_words(meta: dict, words: list):
+    """Words from video descriptions, one at a time: the caller stops as soon as one fits."""
+    opened = set()
+
+    def described(video_id):
+        if video_id in opened:
+            return
+        with infos_lock:
+            known = video_id in infos
+        if not known:
+            if is_blocked():
+                raise Blocked
+            if opened:
+                time.sleep(PAUSE)
+        opened.add(video_id)
+        try:
+            lines = lyrics.description_words(request_info(video_id).result().get("description") or "")
+        except yt_dlp.utils.DownloadError as e:
+            if note_refusal(e):
+                raise Blocked from e
+            return  # this one video is unavailable
+        if lines:
+            yield "youtube", lines, False
+
+    yield from described(meta["id"])
+    same = [r for r in videos_about(lyrics.clean_title(meta["title"])) if lyrics.is_same_song(meta["title"], r["title"])]
+    for row in [r for r in same if r["id"] != meta["id"]][:3]:
+        yield from described(row["id"])
+    # The title led nowhere (another alphabet, say): search for a line that was heard.
+    rows = videos_about(lyrics.memorable(words))[:3]
+    for row in rows:
+        for r in lyrics.lrclib_rows(row["title"], row["channel"])[:2]:
+            yield "lrclib", lyrics.plain_lines(r["text"]), True
+    for row in rows[:2]:
+        yield from described(row["id"])
 
 
 def make_lyrics(video_id: str, job: dict):
@@ -426,8 +483,9 @@ def make_lyrics(video_id: str, job: dict):
         job["state"] = "none"
         return
     job["state"] = "search"
+    given = bool(meta["lyrics"].strip()) and not waiting_for_words(meta)
     early = early_words.pop(video_id, None)
-    candidates = early.result() if early and not meta["lyrics"].strip() else find_words(meta)
+    candidates = early.result() if early and not given else find_words(meta)
     if lyrics.model_missing():
         if shutil.disk_usage(HOME).free < 5_000_000_000:
             raise RuntimeError("พื้นที่ในไดรฟ์ไม่พอสำหรับ AI ฟังเสียงร้อง ต้องว่างอย่างน้อย 5 GB")
@@ -442,38 +500,57 @@ def make_lyrics(video_id: str, job: dict):
     thai = len(re.findall("[ก-๙]", known)) > len(re.findall("[A-Za-z]", known)) * 0.3
     words = lyrics.listen(audio, "th" if thai else None, lambda p: job.update(progress=round(p, 3)))
     text, source = lyrics.time_words(candidates, words, audio)
-    if source == "heard":
-        if meta["lyrics"].strip():
-            text = ""  # the words given by the user do not fit: keep them rather than replace them
-        else:
-            job.update(state="search", progress=0)
-            text, source = lyrics.time_words(find_by_ear(words), words, audio)
+    retry = False
+    if source == "heard" and given:
+        text = ""  # the words given by the user do not fit: keep them rather than replace them
+    elif source == "heard":
+        job.update(state="search", progress=0)
+        try:
+            for candidate in youtube_words(meta, words):
+                better = lyrics.time_words([candidate], words, audio)
+                if better[1] != "heard":
+                    text, source = better
+                    break
+        except Blocked:
+            retry = True
     while library_store.moving:
         time.sleep(0.5)
     with meta_lock:
         now = read_meta(video_id)
         if now and now["lyrics"] == meta["lyrics"]:  # not edited by the user in the meantime
             now["aiTried"] = True
-            if text:
+            if text and not (source == "heard" and meta["lyrics"].strip()):
                 now.update(lyrics=text, offset=0, lyricsSource=source)
+            if source == "heard" and not given:
+                now["retryWords"] = retry
+            else:
+                now.pop("retryWords", None)
             write_meta(now)
     job.update(state="done" if text else "none", progress=1)
 
 
-def ai_worker():
-    # Songs that were stored without lyrics get them now.
+def request_unfinished():
+    """Songs stored without lyrics, and songs whose words could not be searched because of a refusal."""
     for path in library_store.folder.glob("*/meta.json"):
         try:
             meta = json.loads(path.read_text("utf-8"))
-            if not meta["lyrics"].strip() and not meta.get("aiTried") and not meta.get("lyricsSource"):
+            empty = not meta["lyrics"].strip() and not meta.get("aiTried") and not meta.get("lyricsSource")
+            if empty or (waiting_for_words(meta) and not is_blocked()):
                 request_ai(meta["id"], first=False)
         except (OSError, ValueError, KeyError):
             continue
+
+def ai_worker():
+    request_unfinished()
+    looked = time.time()
     while True:
         if not ai_wake.wait(30):
             lyrics.unload()
-            ai_wake.wait()
+            ai_wake.wait(600)
         ai_wake.clear()
+        if not ai_waiting and not is_blocked() and time.time() - looked > RETRY_EVERY:
+            looked = time.time()
+            request_unfinished()
         while ai_waiting:
             with ai_lock:
                 video_id = ai_waiting.pop(0)
@@ -499,9 +576,13 @@ def prepare_queue():
         queue_changed.clear()
         while True:
             todo = next((s["id"] for s in list(queue)
-                         if not read_meta(s["id"]) and s["id"] not in jobs), None)
+                         if not read_meta(s["id"]) and jobs.get(s["id"], {"refused": True}).get("refused")), None)
             if not todo:
                 break
+            if is_blocked():  # the songs keep their place and are tried again later
+                queue_changed.wait(60)
+                queue_changed.clear()
+                continue
             job = claim(todo)
             if job:
                 process(todo, job)
@@ -541,10 +622,18 @@ def library():
             for m in metas]
 
 
+prefetched: list = []
+
+
 @app.post("/api/songs/{video_id}/prefetch")
 def prefetch(video_id: str):
-    if not read_meta(video_id):
-        request_info(video_id)
+    """Only a guess that the song will be sung, so it gives way when there are many or YouTube refuses."""
+    now = time.time()
+    if not read_meta(video_id) and not is_blocked():
+        prefetched[:] = [t for t in prefetched if now - t < 600]
+        if len(prefetched) < 12 and (not prefetched or now - prefetched[-1] > 4):
+            prefetched.append(now)
+            request_info(video_id)
     return {"ok": True}
 
 
@@ -746,6 +835,7 @@ def save_lyrics(video_id: str, body: LyricsUpdate):
             meta.update(change)
             if "lyrics" in change:
                 meta["lyricsSource"] = "user"
+                meta.pop("retryWords", None)
             write_meta(meta)
             return meta
         job = jobs.get(video_id)
