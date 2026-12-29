@@ -8,7 +8,7 @@
 
 [Setup]
 AppId={{6B0F6E0B-6C0E-4F43-9A35-3C3B7C1D5E21}
-AppName=คาราโอเกะ
+AppName=ออแกน คาราโอเกะ
 AppVersion={#AppVersion}
 AppPublisher=Karaoke
 VersionInfoVersion={#AppVersion}
@@ -41,16 +41,19 @@ Name: "desktopicon"; Description: "สร้างไอคอนบนเดส
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\app"
+; Shortcuts of version 1.0, before the program was renamed.
+Type: files; Name: "{userprograms}\คาราโอเกะ.lnk"
+Type: files; Name: "{userdesktop}\คาราโอเกะ.lnk"
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{userprograms}\คาราโอเกะ"; Filename: "{#Runtime}\venv\Scripts\pythonw.exe"; Parameters: """{app}\app\desktop.py"""; WorkingDir: "{app}"; IconFilename: "{app}\app\karaoke.ico"; AppUserModelID: "Karaoke.Desktop"
-Name: "{userdesktop}\คาราโอเกะ"; Filename: "{#Runtime}\venv\Scripts\pythonw.exe"; Parameters: """{app}\app\desktop.py"""; WorkingDir: "{app}"; IconFilename: "{app}\app\karaoke.ico"; AppUserModelID: "Karaoke.Desktop"; Tasks: desktopicon
+Name: "{userprograms}\ออแกน คาราโอเกะ"; Filename: "{#Runtime}\venv\Scripts\pythonw.exe"; Parameters: """{app}\app\desktop.py"""; WorkingDir: "{app}"; IconFilename: "{app}\app\karaoke.ico"; AppUserModelID: "Karaoke.Desktop"
+Name: "{userdesktop}\ออแกน คาราโอเกะ"; Filename: "{#Runtime}\venv\Scripts\pythonw.exe"; Parameters: """{app}\app\desktop.py"""; WorkingDir: "{app}"; IconFilename: "{app}\app\karaoke.ico"; AppUserModelID: "Karaoke.Desktop"; Tasks: desktopicon
 
 [Run]
-Filename: "{#Runtime}\venv\Scripts\pythonw.exe"; Parameters: """{app}\app\desktop.py"""; WorkingDir: "{app}"; Description: "เปิดคาราโอเกะ"; Flags: postinstall nowait skipifsilent
+Filename: "{#Runtime}\venv\Scripts\pythonw.exe"; Parameters: """{app}\app\desktop.py"""; WorkingDir: "{app}"; Description: "เปิดออแกน คาราโอเกะ"; Flags: postinstall nowait skipifsilent
 Filename: "{#Runtime}\venv\Scripts\pythonw.exe"; Parameters: """{app}\app\desktop.py"""; WorkingDir: "{app}"; Flags: nowait; Check: IsUpdate
 
 [UninstallDelete]
@@ -100,7 +103,7 @@ begin
   Result := WaitUntilClosed(Seconds);
   while not Result do
   begin
-    if SuppressibleMsgBox('โปรแกรมคาราโอเกะเปิดอยู่ ปิดโปรแกรมก่อน แล้วกด OK', mbInformation, MB_OKCANCEL, IDCANCEL) = IDCANCEL then
+    if SuppressibleMsgBox('โปรแกรมออแกน คาราโอเกะ เปิดอยู่ ปิดโปรแกรมก่อน แล้วกด OK', mbInformation, MB_OKCANCEL, IDCANCEL) = IDCANCEL then
       Exit;
     Result := WaitUntilClosed(1);
   end;
@@ -221,7 +224,7 @@ begin
     end;
     // Loading everything once here also spares the first start a long wait for the virus scanner.
     if Result = '' then
-      Result := RunStep('4/4 โหลดโมเดล', Py, '-c "import yt_dlp, uvicorn, fastapi, webview, imageio_ffmpeg; from demucs.pretrained import get_model; get_model(''htdemucs'')"');
+      Result := RunStep('4/4 โหลดโมเดล', Py, '-c "import yt_dlp, uvicorn, fastapi, webview, imageio_ffmpeg, faster_whisper; from demucs.pretrained import get_model; get_model(''htdemucs'')"');
     if Result = '' then
     begin
       RunStep('เก็บกวาดไฟล์ชั่วคราว', Uv, 'cache clean');
@@ -240,7 +243,7 @@ end;
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
   if (Step = usPostUninstall) and not UninstallSilent then
-    if MsgBox('เพลงที่เก็บไว้จะไม่ถูกลบ' + #13#10#13#10 + 'ลบ AI และการตั้งค่า (ประมาณ 5 GB) ด้วยไหม'
+    if MsgBox('เพลงที่เก็บไว้จะไม่ถูกลบ' + #13#10#13#10 + 'ลบ AI และการตั้งค่า (ประมาณ 8 GB) ด้วยไหม'
       + #13#10 + 'ตอบ "ไม่" ถ้าจะติดตั้งใหม่ภายหลัง', mbConfirmation, MB_YESNO) = IDYES then
       DelTree(RuntimeDir, True, True, True);
 end;
