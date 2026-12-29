@@ -28,13 +28,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+import lyrics
 import updater
 from library import HOME, FolderError, Library
 
 ROOT = Path(__file__).resolve().parent
 library_store = Library()
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-PORT = 8765
+PORT = int(os.environ.get("KARAOKE_PORT", 8765))
 # The installer puts Deno beside Python on computers without Node.js.
 DENO = Path(sys.executable).with_name("deno.exe")
 JS_RUNTIMES = {"node": {}, "deno": {"path": str(DENO)} if DENO.exists() else {}}
@@ -81,57 +82,6 @@ def write_meta(meta: dict):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), "utf-8")
     tmp.replace(path)
-
-
-# ---------- lyrics (lrclib.net) ----------
-
-NOISE = re.compile(
-    r"official|music\s*video|lyrics?|video|audio|karaoke|\bm/?v\b|\bhd\b|\b4k\b|เนื้อเพลง|คาราโอเกะ", re.I)
-
-
-def clean_title(title: str) -> str:
-    title = re.sub(r"[\(\[【「].*?[\)\]】」]", " ", title)
-    title = NOISE.sub(" ", title)
-    return re.sub(r"\s+", " ", title).strip(" -|:")
-
-
-def squash(text: str) -> str:
-    # Keep combining marks: Thai vowels and tone marks are not matched by \w.
-    return re.sub(r"[\s\-_|:,.!?'\"’()\[\]&/]+", "", text).lower()
-
-
-def lrclib_search(query: str) -> list:
-    url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": query})
-    req = urllib.request.Request(url, headers={"User-Agent": "local-karaoke/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as res:
-        rows = json.load(res)
-    return [{
-        "title": r.get("trackName") or "",
-        "artist": r.get("artistName") or "",
-        "duration": r.get("duration") or 0,
-        "synced": bool(r.get("syncedLyrics")),
-        "text": r.get("syncedLyrics") or r.get("plainLyrics") or "",
-    } for r in rows if r.get("syncedLyrics") or r.get("plainLyrics")]
-
-
-def find_lyrics(title: str, channel: str, duration: float) -> str:
-    """Only auto-pick a timed result whose name and length both match the video."""
-    cleaned = clean_title(title)
-    parts = [p.strip() for p in re.split(r"\s[-–|]\s|[|:]", cleaned) if p.strip()]
-    queries = [cleaned, *(f"{p} {channel}" for p in parts), *parts]
-    haystack = squash(title + channel)
-    for query in list(dict.fromkeys(queries))[:6]:
-        try:
-            rows = lrclib_search(query)
-        except (OSError, ValueError):
-            continue
-        good = [r for r in rows if r["synced"] and squash(r["title"])
-                and squash(r["title"]) in haystack
-                and squash(r["artist"]) in haystack
-                and abs(r["duration"] - duration) <= 10]
-        if good:
-            return min(good, key=lambda r: abs(r["duration"] - duration))["text"]
-    return ""
 
 
 # ---------- vocal removal ----------
@@ -326,10 +276,14 @@ def request_video(video_id: str) -> dict:
 def add_lyrics(job: dict):
     song = job["song"]
     try:
-        text = find_lyrics(song["title"], song["channel"], song["duration"])
+        rows = lyrics.lrclib_rows(song["title"], song["channel"])
+        text = lyrics.pick_timed(rows, song["title"], song["channel"], song["duration"])
         with meta_lock:
             if not job["edited"]:
                 song["lyrics"] = text
+        if not text:  # use the time until the song is separated
+            early_words[song["id"]] = words_pool.submit(find_words, dict(song))
+            words_pool.submit(lyrics.get_ready)
     finally:
         job["lyricsDone"] = True
 
@@ -353,7 +307,7 @@ def process(video_id: str, job: dict):
                        "channel": re.sub(r"\s*-\s*Topic$", "", artist),
                        "duration": info.get("duration") or 0, "lyrics": "", "offset": 0}
         with tempfile.TemporaryDirectory(prefix="karaoke-") as tmp:
-            lyrics = lyrics_pool.submit(add_lyrics, job)
+            words = lyrics_pool.submit(add_lyrics, job)
             request_video(video_id)
             source = download(video_id, Path(tmp), format="bestaudio/best",
                               progress_hooks=[progress_hook(lambda p: job.update(progress=p))])
@@ -378,12 +332,14 @@ def process(video_id: str, job: dict):
         job["state"] = "save"
         target = song_dir(video_id)
         target.mkdir(exist_ok=True)
-        encode(pcm[:, :2], target / "instrumental.m4a")
-        encode(pcm[:, 2:], target / "vocals.m4a")
-        lyrics.exception()  # wait for it
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(encode, (pcm[:, :2], pcm[:, 2:]), (target / "instrumental.m4a", target / "vocals.m4a")))
+        words.exception()  # wait for it
         with meta_lock:
             write_meta(job["song"])  # written last: its presence marks the song as complete
         job.update(state="done", progress=1)
+        if not job["song"]["lyrics"].strip():
+            request_ai(video_id)
         # The page may still be reading the live audio; after that the files take over.
         release = threading.Timer(120, job.update, kwargs={"pcm": None})
         release.daemon = True
@@ -393,6 +349,140 @@ def process(video_id: str, job: dict):
         job.update(state="error", error=explain(e), pcm=None)
     finally:
         urgent.discard(video_id)
+
+
+# ---------- AI lyrics: one song at a time, the last one asked for goes first ----------
+
+ai_jobs: dict = {}
+early_words: dict = {}  # searches started while the song was still downloading
+words_pool = ThreadPoolExecutor(3)
+ai_waiting: list = []
+ai_lock = threading.Lock()
+ai_wake = threading.Event()
+
+
+def request_ai(video_id: str, first=True) -> dict:
+    with ai_lock:
+        job = ai_jobs.get(video_id)
+        if not job or job["state"] in ("done", "none", "error"):
+            job = ai_jobs[video_id] = {"state": "wait", "progress": 0}
+            ai_waiting.insert(0 if first else len(ai_waiting), video_id)
+        elif first and video_id in ai_waiting:
+            ai_waiting.remove(video_id)
+            ai_waiting.insert(0, video_id)
+    ai_wake.set()
+    return job
+
+
+def find_words(meta: dict) -> list:
+    """Every text that might be this song's words: (source, lines, is it known to be only lyrics)."""
+    found = []
+    if meta["lyrics"].strip():
+        return [("text", lyrics.plain_lines(meta["lyrics"]), True)]
+    seen = set()
+    for row in lyrics.lrclib_rows(meta["title"], meta["channel"]):
+        lines = lyrics.plain_lines(row["text"])
+        key = lyrics.squash("".join(lines))[:200]
+        if key and key not in seen and len(seen) < 4:
+            seen.add(key)
+            found.append(("lrclib", lines, True))
+    others = [r for r in videos_about(lyrics.clean_title(meta["title"])) if lyrics.is_same_song(meta["title"], r["title"])]
+    return found + described([meta["id"], *(r["id"] for r in others if r["id"] != meta["id"])][:5])
+
+
+def videos_about(query: str) -> list:
+    try:
+        with ydl(extract_flat=True, skip_download=True) as y:
+            return song_rows(y.extract_info(f"ytsearch8:{query} เนื้อเพลง", download=False)["entries"])
+    except (yt_dlp.utils.DownloadError, KeyError, TypeError) as e:
+        print(f"looking for words: {e}", file=sys.stderr)
+        return []
+
+
+def described(ids: list) -> list:
+    """Words that uploaders wrote into the description of these videos."""
+    found = []
+    for video_id in ids:
+        try:
+            lines = lyrics.description_words(request_info(video_id).result().get("description") or "")
+        except Exception:  # one unavailable video must not stop the others
+            continue
+        if lines:
+            found.append(("youtube", lines, False))
+    return found
+
+
+def find_by_ear(words: list) -> list:
+    """The title led nowhere (another alphabet, say): search for a line that was heard."""
+    rows, found = videos_about(lyrics.memorable(words))[:5], []
+    for row in rows[:3]:
+        found += [("lrclib", lyrics.plain_lines(r["text"]), True) for r in lyrics.lrclib_rows(row["title"], row["channel"])[:2]]
+    return found + described([r["id"] for r in rows])
+
+
+def make_lyrics(video_id: str, job: dict):
+    meta = read_meta(video_id)
+    if not meta:
+        job["state"] = "none"
+        return
+    job["state"] = "search"
+    early = early_words.pop(video_id, None)
+    candidates = early.result() if early and not meta["lyrics"].strip() else find_words(meta)
+    if lyrics.model_missing():
+        if shutil.disk_usage(HOME).free < 5_000_000_000:
+            raise RuntimeError("พื้นที่ในไดรฟ์ไม่พอสำหรับ AI ฟังเสียงร้อง ต้องว่างอย่างน้อย 5 GB")
+        job.update(state="model", progress=0)
+        lyrics.fetch_model(lambda p: job.update(progress=round(p, 3)))
+    while urgent:  # someone is waiting for a song: that comes first
+        time.sleep(0.2)
+    job.update(state="listen", progress=0)
+    raw = ffmpeg(["-i", str(song_dir(video_id) / "vocals.m4a"), "-f", "f32le", "-ac", "1", "-ar", str(lyrics.RATE), "-"])
+    audio = np.frombuffer(raw, "<f4").copy()
+    known = meta["title"] + "".join("".join(lines) for _, lines, _ in candidates)
+    thai = len(re.findall("[ก-๙]", known)) > len(re.findall("[A-Za-z]", known)) * 0.3
+    words = lyrics.listen(audio, "th" if thai else None, lambda p: job.update(progress=round(p, 3)))
+    text, source = lyrics.time_words(candidates, words, audio)
+    if source == "heard":
+        if meta["lyrics"].strip():
+            text = ""  # the words given by the user do not fit: keep them rather than replace them
+        else:
+            job.update(state="search", progress=0)
+            text, source = lyrics.time_words(find_by_ear(words), words, audio)
+    while library_store.moving:
+        time.sleep(0.5)
+    with meta_lock:
+        now = read_meta(video_id)
+        if now and now["lyrics"] == meta["lyrics"]:  # not edited by the user in the meantime
+            now["aiTried"] = True
+            if text:
+                now.update(lyrics=text, offset=0, lyricsSource=source)
+            write_meta(now)
+    job.update(state="done" if text else "none", progress=1)
+
+
+def ai_worker():
+    # Songs that were stored without lyrics get them now.
+    for path in library_store.folder.glob("*/meta.json"):
+        try:
+            meta = json.loads(path.read_text("utf-8"))
+            if not meta["lyrics"].strip() and not meta.get("aiTried") and not meta.get("lyricsSource"):
+                request_ai(meta["id"], first=False)
+        except (OSError, ValueError, KeyError):
+            continue
+    while True:
+        if not ai_wake.wait(30):
+            lyrics.unload()
+            ai_wake.wait()
+        ai_wake.clear()
+        while ai_waiting:
+            with ai_lock:
+                video_id = ai_waiting.pop(0)
+            job = ai_jobs[video_id]
+            try:
+                make_lyrics(video_id, job)
+            except Exception as e:
+                print(f"[{video_id}] AI lyrics: {type(e).__name__}: {e}", file=sys.stderr)
+                job.update(state="error", error=explain(e))
 
 
 # ---------- queue: songs are prepared in the background, in queue order ----------
@@ -433,7 +523,10 @@ def search(q: str):
             info = y.extract_info(target, download=False)
     except yt_dlp.utils.DownloadError as e:
         raise HTTPException(502, f"ค้นหาไม่สำเร็จ: {explain(e)}")
-    rows = info.get("entries") if "entries" in info else [info]
+    return song_rows(info.get("entries") if "entries" in info else [info])
+
+
+def song_rows(rows) -> list:
     return [{"id": r["id"], "title": r.get("title") or "", "channel": r.get("channel") or r.get("uploader") or "",
              "duration": r.get("duration") or 0, "ready": read_meta(r["id"]) is not None}
             for r in rows if r and re.fullmatch(r"[A-Za-z0-9_-]{11}", r.get("id") or "")]
@@ -443,7 +536,8 @@ def search(q: str):
 def library():
     paths = sorted(library_store.folder.glob("*/meta.json"), key=lambda p: p.parent.stat().st_ctime, reverse=True)
     metas = [json.loads(p.read_text("utf-8")) for p in paths]
-    return [{k: m[k] for k in ("id", "title", "channel", "duration")} | {"hasLyrics": bool(m["lyrics"])}
+    busy = {k for k, j in ai_jobs.items() if j["state"] not in ("done", "none", "error")}
+    return [{k: m[k] for k in ("id", "title", "channel", "duration")} | {"hasLyrics": bool(m["lyrics"].strip()), "aiBusy": m["id"] in busy}
             for m in metas]
 
 
@@ -472,7 +566,7 @@ def status(video_id: str):
     job = jobs.get(video_id)
     if not meta and not job:
         raise HTTPException(404, "ไม่พบเพลงนี้")
-    out = {"state": "done", "progress": 1, "song": meta, "lyricsDone": True, "ready": 0, "total": 0}
+    out = {"state": "done", "progress": 1, "song": meta, "lyricsDone": True, "ready": 0, "total": 0, "ai": ai_jobs.get(video_id)}
     if job:
         if not meta:
             out |= {k: job[k] for k in ("state", "progress", "song", "lyricsDone")} | {"error": job.get("error")}
@@ -558,6 +652,85 @@ def set_queue(items: list[QueueItem]):
     return get_queue()
 
 
+# ---------- favourites, playlists and history ----------
+
+COLLECTIONS_FILE = HOME / "collections.json"
+
+
+class Playlist(BaseModel):
+    name: str
+    songs: list[QueueItem] = []
+
+
+class Collections(BaseModel):
+    favorites: list[QueueItem] = []
+    history: list[QueueItem] = []
+    playlists: list[Playlist] = []
+
+
+@app.get("/api/collections")
+def get_collections():
+    try:
+        return Collections.model_validate_json(COLLECTIONS_FILE.read_text("utf-8"))
+    except FileNotFoundError:
+        return Collections()
+    except (OSError, ValueError):
+        raise HTTPException(500, "อ่านเพลงโปรดและเพลย์ลิสต์ไม่ได้")  # never overwrite it with an empty one
+
+
+@app.put("/api/collections")
+def set_collections(body: Collections):
+    body.history = body.history[:200]
+    for item in [*body.favorites, *body.history, *(s for p in body.playlists for s in p.songs)]:
+        song_dir(item.id)  # rejects malformed ids
+    with jobs_lock:
+        tmp = COLLECTIONS_FILE.with_suffix(".tmp")
+        tmp.write_text(body.model_dump_json(indent=1), "utf-8")
+        tmp.replace(COLLECTIONS_FILE)
+    return body
+
+
+# ---------- charts ----------
+
+CHARTS_FILE = HOME / "charts.json"
+CHART_HOURS = 6
+CHARTS = {
+    # YouTube's own weekly chart, "Top 100 Music Videos Thailand".
+    "hits": "https://www.youtube.com/playlist?list=PL4fGSI1pDJn5J-6eohuDgVr8lTdRpcVQo",
+    # Music videos uploaded within the last month.
+    "new": "https://www.youtube.com/results?sp=EgQIBBAB&search_query=" + urllib.parse.quote("เพลงใหม่ official mv"),
+}
+chart_locks = {name: threading.Lock() for name in CHARTS}
+
+
+def read_charts() -> dict:
+    try:
+        return json.loads(CHARTS_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+@app.get("/api/charts/{name}")
+def chart(name: str):
+    if name not in CHARTS:
+        raise HTTPException(404)
+    with chart_locks[name]:
+        saved = read_charts().get(name)
+        if not saved or time.time() - saved["at"] > CHART_HOURS * 3600:
+            try:
+                with ydl(extract_flat=True, skip_download=True, playlistend=50) as y:
+                    rows = song_rows(y.extract_info(CHARTS[name], download=False).get("entries") or [])
+                rows = [r for r in rows if 90 <= r["duration"] <= 480]
+                if rows:
+                    with jobs_lock:
+                        saved = {"at": time.time(), "songs": rows}
+                        CHARTS_FILE.write_text(json.dumps(read_charts() | {name: saved}, ensure_ascii=False), "utf-8")
+            except yt_dlp.utils.DownloadError as e:
+                if not saved:
+                    raise HTTPException(502, f"โหลดรายการเพลงไม่สำเร็จ: {explain(e)}")
+    return [r | {"ready": read_meta(r["id"]) is not None} for r in (saved or {"songs": []})["songs"]]
+
+
 class LyricsUpdate(BaseModel):
     lyrics: str | None = None
     offset: float | None = None
@@ -571,6 +744,8 @@ def save_lyrics(video_id: str, body: LyricsUpdate):
         meta = read_meta(video_id)
         if meta:
             meta.update(change)
+            if "lyrics" in change:
+                meta["lyricsSource"] = "user"
             write_meta(meta)
             return meta
         job = jobs.get(video_id)
@@ -581,10 +756,26 @@ def save_lyrics(video_id: str, body: LyricsUpdate):
         return dict(job["song"])
 
 
+@app.get("/api/ai")
+def ai_state():
+    busy = [j for j in list(ai_jobs.values()) if j["state"] not in ("done", "none", "error")]
+    now = next((j for j in busy if j["state"] != "wait"), busy[0] if busy else {"state": "done", "progress": 1})
+    return {"left": len(busy), "state": now["state"], "progress": now["progress"]}
+
+
+@app.post("/api/songs/{video_id}/ai-lyrics")
+def ai_lyrics(video_id: str):
+    """Find and time the lyrics, or time the words that are already there."""
+    refuse_while_moving()
+    if not read_meta(video_id):
+        raise HTTPException(409, "รอเตรียมเพลงให้เสร็จก่อน")
+    return request_ai(video_id)
+
+
 @app.get("/api/lyrics")
 def lyrics_search(q: str):
     try:
-        return lrclib_search(clean_title(q) or q)[:20]
+        return lyrics.lrclib_search(lyrics.clean_title(q) or q)[:20]
     except (OSError, ValueError):
         raise HTTPException(502, "ติดต่อเว็บเนื้อเพลงไม่ได้ ลองใหม่อีกครั้ง")
 
@@ -658,7 +849,7 @@ def update_install():
 app.mount("/", StaticFiles(directory=ROOT / "web", html=True))
 
 def start_background():
-    for job in (warm_up, prepare_queue, updater.check):
+    for job in (warm_up, prepare_queue, ai_worker, updater.check):
         threading.Thread(target=job, daemon=True).start()
 
 

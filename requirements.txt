@@ -6,3 +6,4 @@ soundfile==0.14.0
 numpy==2.6.0
 demucs==4.0.1
 pywebview==6.2.1
+faster-whisper==1.2.1

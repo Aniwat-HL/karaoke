@@ -17,7 +17,7 @@ elseif ($Repo -and -not $UpdateApi) { Set-Content $remembered $Repo -Encoding as
 $app = Join-Path ([IO.Path]::GetTempPath()) ('karaoke-build-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $app, $Out | Out-Null
 try {
-    foreach ($f in 'server.py', 'library.py', 'updater.py', 'desktop.py', 'requirements.txt', 'karaoke.ico') {
+    foreach ($f in 'server.py', 'library.py', 'lyrics.py', 'updater.py', 'desktop.py', 'requirements.txt', 'karaoke.ico') {
         Copy-Item "$PSScriptRoot\$f" $app
     }
     Copy-Item "$PSScriptRoot\web" $app -Recurse

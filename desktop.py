@@ -15,7 +15,7 @@ if sys.stdout is None or sys.stderr is None:  # pythonw has no console: keep a l
         log.unlink()
     sys.stdout = sys.stderr = open(log, "a", encoding="utf-8", buffering=1)
 
-TITLE = "คาราโอเกะ"
+TITLE = "ออแกน คาราโอเกะ"
 ICON = Path(__file__).resolve().parent / "karaoke.ico"
 user32 = ctypes.windll.user32
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -72,8 +72,8 @@ def main():
 
         _full = False
 
-    window = webview.create_window(TITLE, f"http://localhost:{port}/", js_api=Api(), width=1280, height=820,
-                                   min_size=(420, 560), background_color="#0c1518")
+    window = webview.create_window(TITLE, f"http://localhost:{port}/", js_api=Api(), width=1360, height=860,
+                                   min_size=(420, 560), background_color="#0f0820")
     updater.on_quit = window.destroy
 
     def set_icon():
