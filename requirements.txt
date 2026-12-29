@@ -1,0 +1,8 @@
+fastapi==0.170.1
+uvicorn==0.58.0
+yt-dlp[default]
+imageio-ffmpeg==0.8.2
+soundfile==0.14.0
+numpy==2.6.0
+demucs==4.0.1
+pywebview==6.2.1
